@@ -1,0 +1,48 @@
+name: rules
+on:
+  push:
+    branches: [bun-rules]
+permissions:
+  contents: read
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/packages/conformance/test/
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: bun install --frozen-lockfile
+      - run: |
+          bun run --cwd packages/tla-ts build > dist.txt 2>&1 || { tail -20 dist.txt; exit 1; }
+          bun packages/tla-ts/scripts/build-aot.ts --outfile "$PWD/packages/tla-ts/tla-native" > build.txt 2>&1 || { tail -20 build.txt; exit 1; }
+      - run: |
+          mkdir models && cd models
+          git clone -q --depth 1 https://github.com/tlaplus/Examples examples &
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/tlaplus/tlaplus tlc && git -C tlc sparse-checkout set tlatools/org.lamport.tlatools/test-model
+          wait
+      - run: sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) > apt.txt 2>&1 || tail -5 apt.txt
+      - run: |
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          NATIVE="$PWD/packages/tla-ts/tla-native"
+          for spec in examples/specifications/SlidingPuzzles/SlidingPuzzles:SlidingPuzzles tlc/tlatools/org.lamport.tlatools/test-model/pcal/MacroQuicksort:MacroQuicksort examples/specifications/SlushProtocol/Slush:SlushSmall tlc/tlatools/org.lamport.tlatools/test-model/EWD840/MC06:MC06; do
+            path="${spec%%:*}"; name="${spec##*:}"
+            cd "$GITHUB_WORKSPACE/models/$(dirname "$path")"
+            perf record -q -F 2000 -g -o /tmp/p.data "$NATIVE" -workers 1 -fp 0 -seed 0 -noTE -lncheck final -config "$name.cfg" "$(basename "$path").tla" > /tmp/o.txt 2>&1 || true
+            grep 'distinct states found' /tmp/o.txt | tail -1 | sed "s/^/PROF $name: /"
+            perf report -i /tmp/p.data --no-children -g none --percent-limit 0.8 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -40 | sed 's/^/PROF /'
+            echo "PROF callers"; perf report -i /tmp/p.data --children -g none --percent-limit 4 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -40 | sed 's/^/PROF /'
+          done
